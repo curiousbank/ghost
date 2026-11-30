@@ -1,5 +1,7 @@
 # gHOST
 
+<img src="assets/ghost-logo.webp" width="144" height="144" alt="gHOST mascot wearing sunglasses">
+
 gHOST connects a home MAZA wallet to the Pinball handset on your phone. Your computer sends signed reports over Tor and keeps the wallet keys at home. You can also run its local Tor proxy for other wallets that support SOCKS5.
 
 [Open the handset](https://313.cash/ghost) · [Pair a home wallet](https://313.cash/ghost?view=setup#ghost-start) · [Download Python](https://313.cash/dl/ghost) · [Download Rust for Linux x86-64](https://github.com/curiousbank/ghost/releases/tag/rust-v0.1.0)
