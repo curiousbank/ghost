@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+*.pem
+*.sqlite3*
+wallet.dat
+connector-passphrase
+pinball-ghost/

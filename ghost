@@ -1,0 +1,707 @@
+#!/usr/bin/env python3
+"""Pinball gHOST: local MAZA CLI, settlement inbox, and unsigned payment previews."""
+import argparse
+import contextlib
+import os
+import stat
+import base64
+import csv
+from decimal import Decimal
+import hashlib
+import http.client
+import json
+from pathlib import Path
+import re
+import shutil
+import socket
+import ssl
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+
+UNIT = 100_000_000
+MAX = 2_400_000_000 * UNIT
+GENESIS = "00000c7c73d8ce604178dae13f0fc6ec0be3275614366d44b1b4b5c6e238c60c"
+VERSION = "ghost-maza-preview/1"
+NETWORK = "maza-mainnet"
+REQUEST = ("version", "network", "request_id", "expires_at", "connector_sha256", "destination", "amount_atoms", "max_fee_atoms")
+QUOTE = ("height", "tip", "source", "txid", "vout", "input_atoms", "change_atoms", "fee_atoms", "total_atoms", "rate_atoms_per_kb", "rate_source", "unsigned_sha256")
+SPKI = bytes.fromhex("302a300506032b6570032100")
+RPC = {"getblockhash", "getblockchaininfo", "validateaddress", "listunspent", "gettxout", "estimatesmartfee", "getmempoolinfo", "getwalletinfo", "getnetworkinfo", "decoderawtransaction"}
+ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+PINBALL_HOST = "313.cash"
+TOR_PROXY = ("127.0.0.1", 9050)
+WALLET_CLIENTS = {"MAZA": ("maza", "mazad", "maza-qt"),
+                  "Bitcoin Core": ("bitcoind", "bitcoin-qt"),
+                  "Litecoin Core": ("litecoind", "litecoin-qt"),
+                  "Dogecoin Core": ("dogecoind", "dogecoin-qt")}
+
+class Refused(ValueError):
+    pass
+
+def need(condition, message):
+    if not condition:
+        raise Refused(message)
+
+def sha(data):
+    return hashlib.sha256(data).digest()
+
+def number(s, maximum=MAX, minimum=0):
+    need(isinstance(s, str) and re.fullmatch(r"0|[1-9][0-9]{0,17}", s), "Expected an integer string in smallest units.")
+    n = int(s)
+    need(minimum <= n <= maximum, "Value is outside the supported range.")
+    return n
+
+def hash64(s):
+    return isinstance(s, str) and re.fullmatch("[0-9a-f]{64}", s)
+
+def address_hash(address):
+    need(isinstance(address, str) and 26 <= len(address) <= 35 and all(c in ALPHABET for c in address), "Use a standard single-key MAZA mainnet address.")
+    n = 0
+    for c in address:
+        n = n * 58 + ALPHABET.index(c)
+    b = n.to_bytes((n.bit_length()+7)//8, "big")
+    need(len(b)==25 and b[0]==50 and not address.startswith("1") and sha(sha(b[:-4]))[:4]==b[-4:], "Wrong address network or checksum.")
+    return b[1:-4]
+
+def script(address):
+    return b"\x76\xa9\x14" + address_hash(address) + b"\x88\xac"
+
+def request_ok(r, now):
+    need(isinstance(r, dict) and set(r)==set(REQUEST) and r["version"]==VERSION and r["network"]==NETWORK, "Unsupported request format or network.")
+    need(isinstance(r["request_id"], str) and re.fullmatch("[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}", r["request_id"]), "Invalid request ID.")
+    need(now < number(r["expires_at"]) <= now+900, "Preview expired or clock mismatch. Make a fresh request.")
+    need(hash64(r["connector_sha256"]), "Missing paired connector fingerprint.")
+    number(r["max_fee_atoms"], minimum=1)
+    number(r["amount_atoms"], minimum=1)
+    address_hash(r["destination"])
+
+def money(v):
+    need(isinstance(v,(str,int,Decimal)) and not isinstance(v,bool), "Invalid amount from node.")
+    d = Decimal(v)*UNIT
+    need(d.is_finite() and d==d.to_integral_value() and 0<=d<=MAX, "Invalid precision or amount from node.")
+    return int(d)
+
+def unsigned(request, quote):
+    amount = number(request["amount_atoms"], minimum=1)
+    change = number(quote["change_atoms"])
+    outputs = [(amount, request["destination"])]
+    if change:
+        outputs.append((change, quote["source"]))
+    txin = bytes.fromhex(quote["txid"])[::-1] + struct.pack("<I",number(quote["vout"], 0xffffffff)) + b"\x00\xff\xff\xff\xff"
+    body = b"".join(struct.pack("<Q",v)+b"\x19"+script(a) for v,a in outputs)
+    return struct.pack("<I",2)+b"\x01"+txin+bytes([len(outputs)])+body+b"\0\0\0\0"
+
+def transcript(r,q):
+    return ("\n".join(["Pinball Ghost MAZA preview receipt v1", *[r[k] for k in REQUEST], *[q[k] for k in QUOTE]])+"\n").encode("ascii")
+
+def public_der(path):
+    raw = subprocess.run(["openssl","pkey","-pubin","-in",str(path),"-outform","DER"], capture_output=True, check=True, timeout=10).stdout
+    need(len(raw)==44 and raw.startswith(SPKI), "Use the enrolled Ed25519 connector public key.")
+    return raw
+
+def check_quote(r,q,raw,now):
+    request_ok(r,now)
+    need(isinstance(q,dict) and set(q)==set(QUOTE), "Unexpected receipt fields.")
+    need(hash64(q["tip"]) and hash64(q["txid"]) and hash64(q["unsigned_sha256"]), "Invalid receipt hash.")
+    address_hash(q["source"])
+    need(q["source"]!=r["destination"], "Use a different destination and source.")
+    number(q["height"], 0xffffffff, 1)
+    number(q["rate_atoms_per_kb"], minimum=1)
+    need(q["rate_source"] in ("node_estimate","owner_rate"), "Unknown fee source.")
+    fee=number(q["fee_atoms"],number(r["max_fee_atoms"]),1)
+    total=number(q["total_atoms"])
+    need(total==number(r["amount_atoms"])+fee and total+number(q["change_atoms"])==number(q["input_atoms"]), "Input, outputs and fee do not balance.")
+    tx=unsigned(r,q)
+    need(raw==tx.hex() and sha(tx).hex()==q["unsigned_sha256"], "Unsigned bytes differ from the preview.")
+
+@contextlib.contextmanager
+def signing_key(path, tempdir):
+    # Keep the checked file open through signing. OpenSSL must see those same bytes.
+    if os.name == "nt":
+        info = os.lstat(path)
+        need(stat.S_ISREG(info.st_mode) and not info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT,
+             "Use a local encrypted connector key file.")
+        with open(path, "rb") as source:
+            opened = os.fstat(source.fileno())
+            need(os.path.samestat(info, opened) and opened.st_nlink == 1, "Choose the original connector key file.")
+            data = source.read(16385)
+        need(len(data) <= 16384 and re.fullmatch(
+            rb"-----BEGIN ENCRYPTED PRIVATE KEY-----\r?\n[A-Za-z0-9+/=\r\n]+-----END ENCRYPTED PRIVATE KEY-----\s*", data),
+            "Use the passphrase-protected connector key from setup.")
+        encrypted = tempdir / "identity.pem"
+        encrypted.write_bytes(data)
+        yield str(encrypted), ()
+        return
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        info = os.fstat(fd)
+        need(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_nlink == 1
+             and info.st_mode & 0o077 == 0, "Use an owner-only connector key file (chmod 600).")
+        yield f"/dev/fd/{fd}", (fd,)
+    finally:
+        os.close(fd)
+
+def key_operation(operation, key, message, signature=None):
+    with tempfile.TemporaryDirectory(prefix="ghost-receipt-") as directory:
+        p=Path(directory)
+        (p/"message").write_bytes(message)
+        args=["openssl","pkeyutl","-"+operation,"-rawin","-in",str(p/"message")]
+        if operation=="verify":
+            need(isinstance(signature,str) and len(signature)==88,"Invalid connector signature.")
+            sig=base64.b64decode(signature,validate=True)
+            need(len(sig)==64,"Invalid connector signature.")
+            (p/"signature").write_bytes(sig)
+            args.extend(["-inkey",str(key),"-pubin","-sigfile",str(p/"signature")])
+            result=subprocess.run(args,stdout=subprocess.PIPE,timeout=90)
+        else:
+            need(operation=="sign","Unknown connector key operation.")
+            with signing_key(key, p) as (name, fds):
+                passfile=os.environ.get("GHOST_PASSPHRASE_FILE")
+                if passfile and os.name=="posix":
+                    fd=os.open(passfile,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+                    try:
+                        info=os.fstat(fd)
+                        need(stat.S_ISREG(info.st_mode) and info.st_uid==os.getuid() and info.st_mode & 0o077==0 and info.st_nlink==1,
+                             "Use an owner-only connector passphrase file.")
+                        result=subprocess.run(args+["-inkey",name,"-passin","fd:"+str(fd)],pass_fds=(*fds,fd),stdout=subprocess.PIPE,timeout=90)
+                    finally:
+                        os.close(fd)
+                else:
+                    result=subprocess.run(args+["-inkey",name],pass_fds=fds,stdout=subprocess.PIPE,timeout=90)
+        need(result.returncode==0, "Connector key or signature did not match.")
+        return result.stdout
+
+def verify(r,receipt,public_key,now):
+    need(isinstance(receipt,dict) and set(receipt)=={"request","quote","unsigned_hex","signature"} and receipt["request"]==r,"Receipt belongs to a different request.")
+    q=receipt["quote"]
+    check_quote(r,q,receipt["unsigned_hex"],now)
+    need(sha(public_der(public_key)).hex()==r["connector_sha256"], "Wrong paired connector key.")
+    key_operation("verify",public_key,transcript(r,q),receipt["signature"])
+    return q
+
+def native(method,*args):
+    need(method in RPC, "Unsupported preview operation.")
+    cmd=["maza-cli","-rpcconnect=127.0.0.1","-rpcclienttimeout=12","-stdin",method]
+    args=[v if isinstance(v,str) else json.dumps(v,separators=(",",":")) for v in args]
+    proc=subprocess.run(cmd,input="\n".join(args)+("\n" if args else ""),text=True,capture_output=True,timeout=15)
+    need(proc.returncode==0, "Local MAZA Core could not complete "+method+".")
+    if method=="getblockhash":
+        return proc.stdout.strip()
+    if method=="gettxout" and not proc.stdout.strip():
+        return None
+    return json.loads(proc.stdout,parse_float=Decimal)
+
+def build(r,source,owner_rate,rpc=native):
+    request_ok(r,int(time.time()))
+    source_script=script(source).hex()
+    dest_script=script(r["destination"]).hex()
+    need(source!=r["destination"], "Source and destination must differ.")
+    chain=rpc("getblockchaininfo")
+    need(rpc("getblockhash",0)==GENESIS and chain["chain"]=="main" and chain["initialblockdownload"] is False
+         and 0 <= int(time.time())-chain["mediantime"] <= 4*3600 and chain["blocks"]==chain["headers"] and chain["blocks"]>0 and hash64(chain["bestblockhash"]), "Wait for a synchronized MAZA mainnet node.")
+    address=rpc("validateaddress",source)
+    need(address.get("isvalid") and address.get("ismine") is True and not address.get("iswatchonly") and address.get("iscompressed") is True
+         and address.get("scriptPubKey")==source_script, "Choose an owned, compressed single-key MAZA source address.")
+    if owner_rate is None:
+        estimate=rpc("estimatesmartfee",6)
+        need("feerate" in estimate and money(estimate["feerate"])>0, "Node has no six-block fee estimate. Retry later or explicitly supply a local fee rate.")
+        rate=money(estimate["feerate"])
+    else:
+        rate=number(owner_rate, minimum=1)
+    rate=max(rate,money(rpc("getmempoolinfo")["mempoolminfee"]),money(rpc("getnetworkinfo")["relayfee"]),money(rpc("getwalletinfo")["paytxfee"]))
+    amount=number(r["amount_atoms"])
+    cap=number(r["max_fee_atoms"])
+    # Cost of relaying/spending a legacy P2PKH output, using at least Core's default dust rate.
+    dust=(182*max(3000,rate)+999)//1000
+    need(amount>=dust,"Destination amount is below this preview's dust threshold.")
+    coins=rpc("listunspent",1,9999999,[],False,{"minimumAmount":format(Decimal(amount)/UNIT,".8f"),"maximumCount":101})
+    need(isinstance(coins,list) and len(coins)<=100,"Wallet has over 100 qualifying outputs. Use a dedicated coin-only preview wallet.")
+    coins=[c for c in coins if c.get("spendable") is True and c.get("safe") is True and c.get("solvable") is True and c.get("confirmations",0)>=1
+           and c.get("address")==source and c.get("scriptPubKey")==source_script and hash64(c.get("txid")) and type(c.get("vout")) is int and 0<=c["vout"]<=0xffffffff]
+    # Conservative compressed P2PKH signed lengths for one input and one or two outputs.
+    fee1=(193*rate+999)//1000
+    fee2=(227*rate+999)//1000
+    for coin in sorted(coins,key=lambda c:(money(c["amount"]),c["txid"],c["vout"])):
+        available=money(coin["amount"])
+        remainder=available-amount
+        if remainder < fee1:
+            continue
+        change=remainder-fee2
+        if change<dust:
+            fee,change=remainder,0
+        else:
+            fee=fee2
+        if fee<=cap:
+            break
+    else:
+        raise Refused("No single confirmed standard output can cover the amount within your fee cap.")
+    observed=rpc("gettxout",coin["txid"],coin["vout"],True)
+    need(isinstance(observed,dict) and observed.get("bestblock")==chain["bestblockhash"] and observed.get("confirmations",0)>0
+         and observed["scriptPubKey"]["hex"]==source_script and money(observed["value"])==available, "Input or chain tip changed. Request a new preview.")
+    q=dict(height=str(chain["blocks"]),tip=chain["bestblockhash"],source=source,txid=coin["txid"],vout=str(coin["vout"]),input_atoms=str(available),
+           change_atoms=str(change),fee_atoms=str(fee),total_atoms=str(amount+fee),rate_atoms_per_kb=str(rate),rate_source="node_estimate" if owner_rate is None else "owner_rate")
+    tx=unsigned(r,q)
+    q["unsigned_sha256"]=sha(tx).hex()
+    decoded=rpc("decoderawtransaction",tx.hex())
+    expected=[(amount,dest_script)]
+    if change:
+        expected.append((change,source_script))
+    need(decoded["version"]==2 and decoded["locktime"]==0 and len(decoded["vin"])==1
+         and decoded["vin"][0]["txid"]==coin["txid"] and decoded["vin"][0]["vout"]==coin["vout"] and decoded["vin"][0]["scriptSig"]["hex"]==""
+         and decoded["vin"][0]["sequence"]==0xffffffff and [(money(o["value"]),o["scriptPubKey"]["hex"]) for o in decoded["vout"]]==expected, "Native decoder disagrees with the preview.")
+    check_quote(r,q,tx.hex(),int(time.time()))
+    return q,tx.hex()
+
+def read_json(path):
+    with open(path,"rb") as f:
+        raw=f.read(16385)
+    need(len(raw)<=16384,"File too large.")
+    return json.loads(raw)
+
+def local_rpc(arguments):
+    # Only the operator's local argv reaches this command. Inbox messages have no dispatch path here.
+    flags = []
+    while arguments and arguments[0] in ("-stdin", "-named"):
+        flags.append(arguments[0])
+        arguments = arguments[1:]
+    need(arguments and re.fullmatch(r"[a-z][a-z0-9_]*", arguments[0]), "Usage: ghost rpc [-stdin] [-named] METHOD [PARAM ...]")
+    os.execvp("maza-cli", ["maza-cli", "-rpcconnect=127.0.0.1", *flags, *arguments])
+
+
+def run_tor():
+    executable = shutil.which("tor")
+    need(executable, "Install the Tor client on this computer first, then run ghost tor again.")
+    state = Path.home() / ".ghost-tor-client"
+    if os.name == "posix":
+        need(os.getuid() != 0, "Start ghost tor as your normal user.")
+    state.mkdir(mode=0o700, exist_ok=True)
+    info = state.lstat()
+    need(stat.S_ISDIR(info.st_mode), "Tor needs a private directory at ~/.ghost-tor-client.")
+    if os.name == "posix":
+        need(info.st_uid == os.getuid() and info.st_mode & 0o077 == 0,
+             "Tor needs an owner-only directory at ~/.ghost-tor-client.")
+    address = "%s:%d" % TOR_PROXY
+    print("Starting a local Tor client on " + address + ". Wait for Bootstrapped 100%. Ctrl-C stops it.", flush=True)
+    with tempfile.TemporaryDirectory(dir=state) as folder:
+        empty = Path(folder) / "torrc"
+        empty.touch()
+        command = [executable, "--defaults-torrc", str(empty), "-f", str(empty), "--ClientOnly", "1",
+                   "--RunAsDaemon", "0", "--ControlPort", "0", "--SocksPort", address, "--DataDirectory", str(state)]
+        try:
+            result = subprocess.run(command)
+        except KeyboardInterrupt:
+            return
+        need(result.returncode == 0, "Tor stopped. Check its output above. If you already run Tor on port 9050, use that service.")
+
+
+def running_wallets():
+    if os.name == "nt":
+        rows = subprocess.check_output(["tasklist", "/fo", "csv", "/nh"], text=True, timeout=8)
+        names = {os.path.splitext(row[0])[0].lower() for row in csv.reader(rows.splitlines()) if row}
+    else:
+        rows = subprocess.check_output(["ps", "-A", "-o", "comm="], text=True, timeout=8)
+        names = {row.strip().rsplit("/", 1)[-1].lower() for row in rows.splitlines()}
+    return [name for name, clients in WALLET_CLIENTS.items() if names.intersection(clients)]
+
+
+def setup_mode():
+    try:
+        found = running_wallets()
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        found = []
+        print("Local wallet detection unavailable.")
+    print("Recognized running wallets: " + (", ".join(found) or "none detected"))
+    print("Choose a setup guide. The selection does not edit or restart a wallet.")
+    choices = ["gHOST handset"] + found + ["Other wallet"]
+    for index, name in enumerate(choices, 1):
+        print(f"  {index}. {name}")
+    if not sys.stdin.isatty():
+        print("Run ghost setup in a terminal to choose. Local Tor SOCKS5: 127.0.0.1:9050.")
+        return
+    choice = input("Number [1]: ").strip() or "1"
+    need(choice in map(str, range(1, len(choices) + 1)), "Choose a listed number.")
+    name = choices[int(choice) - 1]
+    if name == "gHOST handset":
+        print("With Tor running, use python3 ghost handset in your paired connector folder. Wallet RPC stays on localhost.")
+    elif name in WALLET_CLIENTS:
+        print(name + ": select the SOCKS5 proxy in the wallet’s network settings or add these lines to your active Core configuration:")
+        print("proxy=127.0.0.1:9050\nlisten=0\nupnp=0")
+        print("Apply at your next normal wallet restart. Check peer proxy settings in getnetworkinfo. Plugins and other connections need separate checks.")
+    else:
+        print("Select SOCKS5, host 127.0.0.1, port 9050, proxy DNS, and proxy-only mode in the wallet if supported.")
+        print("A wallet without proxy support needs its own integration.")
+    print("If Tor already runs on 127.0.0.1:9050, leave it running.")
+    if input("Start a dedicated local Tor client now? [y/N] ").strip().lower() in ("y", "yes"):
+        run_tor()
+
+
+def add_transport_options(parser):
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--tor", dest="tor", action="store_true", help="Use local Tor (default)")
+    modes.add_argument("--direct", dest="tor", action="store_false", help="Explicitly use direct HTTPS for this invocation")
+    parser.set_defaults(tor=True)
+
+
+def receive_exact(sock, size):
+    data = bytearray()
+    while len(data) < size:
+        chunk = sock.recv(size - len(data))
+        need(chunk, "The local Tor proxy closed the connection.")
+        data.extend(chunk)
+    return bytes(data)
+
+
+class TorHTTPSConnection(http.client.HTTPSConnection):
+    """Fixed loopback SOCKS5 endpoint, remote name resolution, normal HTTPS verification."""
+
+    def connect(self):
+        host = self.host.encode("ascii")
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as proxy:
+            proxy.settimeout(self.timeout)
+            try:
+                proxy.connect(TOR_PROXY)
+                proxy.sendall(b"\x05\x01\x00")  # SOCKS5, one method, no proxy password.
+                need(receive_exact(proxy, 2) == b"\x05\x00", "Local Tor SOCKS5 negotiation failed.")
+                # Address type 3 passes the hostname to Tor for remote resolution.
+                proxy.sendall(b"\x05\x01\x00\x03" + bytes([len(host)]) + host + struct.pack("!H", self.port))
+                reply = receive_exact(proxy, 4)
+                need(reply[:3] == b"\x05\x00\x00", "Tor could not reach Pinball.")
+                if reply[3] == 3:
+                    length = receive_exact(proxy, 1)[0]
+                else:
+                    length = {1: 4, 4: 16}.get(reply[3], 0)
+                need(length, "Invalid address in the Tor proxy reply.")
+                receive_exact(proxy, length + 2)  # Bound address and port.
+                self.sock = self._context.wrap_socket(proxy, server_hostname=self.host)
+            except ssl.SSLError as error:
+                raise Refused("Could not verify a secure TLS connection to Pinball over Tor.") from error
+            except OSError as error:
+                raise Refused("Tor unavailable. Check the local Tor service on 127.0.0.1:9050.") from error
+
+
+def inbox_call(action, plan, public_key, key, packet=None, *, tor=True):
+    public = public_der(public_key)
+    handle = base64.urlsafe_b64encode(public[-32:]).decode().rstrip("=")
+    path = "/ghost/ledger-inbox/v1/" + handle
+    body = packet if packet is not None else {"action": action}
+    if plan:
+        need(str(uuid.UUID(plan)) == plan, "Use the plan ID from your inbox.")
+        body["plan"] = plan
+    raw = json.dumps(body, separators=(",", ":")).encode()
+    counter = time.time_ns()
+    stamp = str(counter // 1_000_000_000)
+    text = "\n".join(["Pinball gHOST ledger v1", "https://313.cash", path, stamp, str(counter), sha(raw).hex()])
+    sig = key_operation("sign", key, text.encode())
+    connection = TorHTTPSConnection if tor else http.client.HTTPSConnection
+    conn = connection(PINBALL_HOST, timeout=15)
+    try:
+        conn.request("POST", path, raw, {"Content-Type":"application/json", "X-Ghost-Time":stamp,
+                     "X-Ghost-Counter":str(counter), "X-Ghost-Signature":base64.b64encode(sig).decode()})
+        res = conn.getresponse()
+        data = res.read(32769)
+        need(res.status == 200 and len(data) <= 32768, "Pinball held the inbox request (HTTP " + str(res.status) + ").")
+        result = json.loads(data)
+        need(isinstance(result, dict), "Pinball returned an invalid inbox response.")
+        return result
+    except (http.client.HTTPException, json.JSONDecodeError, UnicodeError) as error:
+        raise Refused("Pinball did not return a complete wallet inbox response.") from error
+    finally:
+        conn.close()
+
+
+def prepare_payment(packet, plan, payment, cap, public_key):
+    need(packet.get("version") == "ghost-ledger/1" and packet.get("plan") == plan
+         and packet.get("state") == "ready" and packet.get("network") == NETWORK, "No approved plan for this node.")
+    matches = [item for item in packet["payments"] if item["payment"] == payment]
+    need(len(matches) == 1 and matches[0]["direction"] == "pay" and matches[0]["txid"] is None
+         and matches[0]["received"] is False, "This payment is not outstanding for this payer.")
+    item = matches[0]
+    now = int(time.time())
+    request = dict(version=VERSION, network=NETWORK, request_id=str(uuid.uuid4()), expires_at=str(now+900),
+                   connector_sha256=sha(public_der(public_key)).hex(), destination=item["destination"],
+                   amount_atoms=item["payu"], max_fee_atoms=cap)
+    request_ok(request, now)
+    quote, raw = build(request, item["source"], None)
+    return {"plan":plan, "payment":payment, "request":request, "quote":quote, "unsigned_hex":raw}
+
+
+def handset_rpc(method, *args):
+    if method in RPC:
+        return native(method, *args)
+    need(method in {"signrawtransaction", "sendrawtransaction", "gettransaction", "getmempoolentry"}, "Unsupported handset operation.")
+    cmd = ["maza-cli", "-rpcconnect=127.0.0.1", "-rpcclienttimeout=12", "-stdin", method]
+    params = [a if isinstance(a, str) else json.dumps(a, separators=(",", ":")) for a in args]
+    result = subprocess.run(cmd, input="\n".join(params)+"\n", text=True, capture_output=True, timeout=15)
+    need(result.returncode == 0, "Home Core did not confirm "+method+".")
+    return result.stdout.strip() if method == "sendrawtransaction" else json.loads(result.stdout, parse_float=Decimal)
+
+
+def readings(rpc=handset_rpc):
+    chain = rpc("getblockchaininfo")
+    need(chain["chain"] == "main" and rpc("getblockhash", 0) == GENESIS, "Expected MAZA mainnet.")
+    network = rpc("getnetworkinfo")
+    try:
+        wallet = rpc("getwalletinfo")
+    except Refused:
+        wallet = None
+    state = "absent" if wallet is None else ("unencrypted" if "unlocked_until" not in wallet else
+                                             "unlocked" if wallet["unlocked_until"] > time.time() else "locked")
+    return {"blocks":chain["blocks"], "headers":chain["headers"], "ibd":chain["initialblockdownload"],
+            "peers":network["connections"], "wallet":state, "balance":None if wallet is None else str(money(wallet["balance"]))}
+
+
+def handset_journal():
+    import sqlite3
+    parent = Path.cwd()
+    mode = parent.stat()
+    need(os.name == "posix" and mode.st_uid == os.getuid() and mode.st_mode & 0o077 == 0,
+         "Run spending windows in your owner-only connector directory (mode 700).")
+    os.umask(0o077)
+    path = parent/"handset-receipts.sqlite3"
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        info = os.fstat(fd)
+        need(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_nlink == 1 and info.st_mode & 0o077 == 0,
+             "Use your original private handset receipt store.")
+    finally:
+        os.close(fd)
+    db = sqlite3.connect(path, timeout=5)
+    db.execute("PRAGMA synchronous=FULL")
+    db.execute("CREATE TABLE IF NOT EXISTS handset (outpoint TEXT PRIMARY KEY, ticket TEXT UNIQUE NOT NULL, terms TEXT NOT NULL, raw TEXT NOT NULL, txid TEXT NOT NULL, reported INTEGER NOT NULL DEFAULT 0)")
+    db.commit()
+    return db
+
+
+def op_return(payload):
+    need(1 <= len(payload) <= 75, "Inscriptions accept 1–75 bytes.")
+    return b"\x6a" + bytes([len(payload)]) + payload
+
+
+def home_funding(window, outpoint, rpc):
+    src = window["source"]
+    src_script = script(src)
+    chain = rpc("getblockchaininfo")
+    need(rpc("getblockhash", 0) == GENESIS and chain["chain"] == "main" and chain["initialblockdownload"] is False
+         and chain["blocks"] > 0 and chain["blocks"] == chain["headers"] and 0 <= time.time()-chain["mediantime"] <= 14400
+         and rpc("getnetworkinfo")["connections"] > 0, "Wait for a synchronized, connected home node.")
+    ownership = rpc("validateaddress", src)
+    need(ownership.get("ismine") is True and ownership.get("iscompressed") is True and not ownership.get("iswatchonly")
+         and ownership.get("scriptPubKey") == src_script.hex(), "Choose your owned compressed coin-only funding address.")
+    txid, vout = outpoint.split(":"); index = int(vout)
+    prev = rpc("gettxout",txid,index,True)
+    need(isinstance(prev,dict) and prev["confirmations"]>=1 and prev.get("bestblock")==chain["bestblockhash"]
+         and prev.get("coinbase") is False and prev["scriptPubKey"]["hex"]==src_script.hex(), "Funding output unavailable, immature, or changed.")
+    wallet = rpc("getwalletinfo")
+    need("unlocked_until" not in wallet or wallet["unlocked_until"] > time.time(), "Unlock the home wallet first.")
+    rate=max(3000,money(rpc("getnetworkinfo")["relayfee"]),money(rpc("getmempoolinfo")["mempoolminfee"]),money(wallet["paytxfee"]))
+    dust=(182*rate+999)//1000
+    fee=number(window["fee"], minimum=1)
+    return txid, index, src_script, money(prev["value"]), fee, rate, dust
+
+
+def handset_tx(window, order, outpoint, rpc=handset_rpc):
+    need(order.get("window") == window and time.time() < window["expires"], "Window changed or expired.")
+    txid, index, src_script, value, fee, rate, dust = home_funding(window, outpoint, rpc)
+    src = window["source"]
+    if window["kind"]=="send":
+        need(set(order)=={"window","destination","payu"} and order["destination"]!=src,"Unexpected payment terms.")
+        amount=number(order["payu"],number(window["cap"]),dust)
+        outputs=[(amount,script(order["destination"]))]
+    else:
+        need(window["kind"]=="inscribe" and set(order)=={"window","text"} and isinstance(order["text"],str)
+             and order["text"].strip() and order["text"].isprintable(),"Unexpected inscription terms.")
+        amount=0
+        outputs=[(0,op_return(order["text"].encode("utf-8")))]
+    change=value-amount-fee
+    need(change>=dust,"Funding output must cover the exact debit, fee and non-dust change.")
+    outputs.append((change,src_script))
+    vin=bytes.fromhex(txid)[::-1]+struct.pack("<I",index)+b"\x00\xff\xff\xff\xff"
+    body=b"".join(struct.pack("<Q",v)+bytes([len(sc)])+sc for v,sc in outputs)
+    unsigned=struct.pack("<I",2)+b"\x01"+vin+b"\x02"+body+bytes(4)
+    signed=rpc("signrawtransaction",unsigned.hex(),[],None,"ALL")
+    raw=signed.get("hex","")
+    need(signed.get("complete") is True and isinstance(raw,str) and re.fullmatch(r"(?:[0-9a-f]{2}){40,1024}",raw),"Home wallet did not sign.")
+    decoded=rpc("decoderawtransaction",raw)
+    actual=sha(sha(bytes.fromhex(raw)))[::-1].hex()
+    need(decoded["txid"]==actual and decoded["version"]==2 and decoded["locktime"]==0 and len(decoded["vin"])==1
+         and decoded["vin"][0]["txid"]==txid and decoded["vin"][0]["vout"]==index and decoded["vin"][0]["sequence"]==0xffffffff
+         and [(money(o["value"]),bytes.fromhex(o["scriptPubKey"]["hex"])) for o in decoded["vout"]]==outputs,
+         "Home Core returned different transaction terms.")
+    need(fee >= (len(bytes.fromhex(raw))*rate+999)//1000, "Exact fee is below home relay policy. Open a fresh window.")
+    return raw,actual
+
+
+def known_tx(txid, rpc):
+    try:
+        entry=rpc("gettransaction",txid)
+        if entry.get("txid")==txid and entry.get("confirmations",0)>0:
+            return True
+        return bool(rpc("getmempoolentry",txid))
+    except Refused:
+        return False
+
+
+def execute_order(db, window, order, outpoint, rpc=handset_rpc):
+    need(order.get("window")==window and time.time()<window["expires"],"Unexpected or expired order.")
+    terms=json.dumps(order,sort_keys=True,separators=(",",":"))
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        old=db.execute("SELECT ticket,terms,raw,txid FROM handset WHERE outpoint=?",(outpoint,)).fetchone()
+        if old:
+            need(old[:2]==(window["id"],terms),"This output already has a signed transaction.")
+            raw,txid=old[2:]
+        else:
+            raw,txid=handset_tx(window,order,outpoint,rpc)
+            db.execute("INSERT INTO handset(outpoint,ticket,terms,raw,txid) VALUES (?,?,?,?,?)",(outpoint,window["id"],terms,raw,txid))
+        db.commit()
+    except BaseException:
+        db.rollback()
+        raise
+    if not known_tx(txid,rpc):
+        need(time.time()<window["expires"],"Broadcast window expired.")
+        need(rpc("sendrawtransaction",raw)==txid,"No matching broadcast receipt. Keep the receipt store.")
+    return {"id":window["id"],"txid":txid}
+
+
+def handset_mode(args):
+    import argparse
+    parser=argparse.ArgumentParser(prog="ghost handset",description="Report home wallet readings. An optional window permits one send or inscription from one selected coin-only output.")
+    parser.add_argument("--once",action="store_true")
+    add_transport_options(parser)
+    mode=parser.add_mutually_exclusive_group()
+    mode.add_argument("--allow-send",metavar="MAX_MAZA")
+    mode.add_argument("--allow-inscription",action="store_true")
+    parser.add_argument("--source"); parser.add_argument("--outpoint",metavar="TXID:VOUT"); parser.add_argument("--fee",metavar="MAZA")
+    parser.add_argument("--minutes",type=int,default=15)
+    parser.add_argument("--key",default="connector.pem"); parser.add_argument("--public-key",default="connector.pub.pem")
+    a=parser.parse_args(args)
+    if a.tor:
+        print("Pinball transport: Tor only (127.0.0.1:9050).", file=sys.stderr)
+    else:
+        print("Pinball transport: direct HTTPS for this run.", file=sys.stderr)
+    spend=a.allow_send is not None or a.allow_inscription
+    need(spend or not any((a.source,a.outpoint,a.fee)), "Choose an explicit spending mode for wallet options.")
+    window=db=receipt=None
+    receipt_cursor=0
+    if spend:
+        need(not a.once and 1<=a.minutes<=60 and a.source and a.fee and re.fullmatch(r"[0-9a-f]{64}:(?:0|[1-9]\d{0,9})",a.outpoint or "") and int(a.outpoint.split(":")[1])<=0xffffffff,
+             "Supply a source, one coin-only TXID:VOUT, an exact fee and a 1–60 minute window.")
+        address_hash(a.source)
+        def entry_money(raw):
+            need(isinstance(raw,str) and re.fullmatch(r"(?:0|[1-9]\d{0,9})(?:\.\d{1,8})?",raw),"Use a positive MAZA decimal.")
+            n=money(raw);need(n>0,"Choose a positive amount.");return str(n)
+        cap=entry_money(a.allow_send) if a.allow_send is not None else "0"
+        fee=entry_money(a.fee)
+        db=handset_journal()
+        need(not db.execute("SELECT 1 FROM handset WHERE outpoint=?",(a.outpoint,)).fetchone(),"Output has already been used.")
+        window={"id":str(uuid.uuid4()),"kind":"send" if a.allow_send is not None else "inscribe","cap":cap,
+                "fee":fee,"source":a.source,"expires":int(time.time())+a.minutes*60}
+        _, _, _, value, exact_fee, rate, dust = home_funding(window, a.outpoint, handset_rpc)
+        need(value >= int(cap)+exact_fee+dust and (a.allow_inscription or int(cap)>=dust),
+             "Select an output that covers the limit, exact fee and non-dust change.")
+        need(exact_fee >= (260*rate+999)//1000, "Choose a sufficient fee for this home window.")
+        print("One home window open. Exact network fee: "+a.fee+" MAZA. Ctrl-C closes this connector.",file=sys.stderr)
+    elif Path("handset-receipts.sqlite3").exists():
+        db=handset_journal()
+    try:
+        while True:
+            try:
+                if window and time.time()>=window["expires"]:window=None
+                if db and not receipt:
+                    rows=db.execute("SELECT rowid,ticket,txid FROM handset WHERE reported=0 AND rowid>? ORDER BY rowid LIMIT 8",(receipt_cursor,)).fetchall()
+                    if not rows:receipt_cursor=0
+                    for receipt_cursor,ticket,txid in rows:
+                        if known_tx(txid,handset_rpc):
+                            receipt={"id":ticket,"txid":txid};break
+                packet=inbox_call("handset",None,a.public_key,a.key,{"action":"handset","reading":readings(),"window":window,"receipt":receipt}, tor=a.tor)
+                if receipt and packet.get("received")==receipt["id"]:
+                    db.execute("UPDATE handset SET reported=1 WHERE ticket=?",(receipt["id"],));db.commit();receipt=None
+                elif receipt:
+                    receipt=None  # Other outstanding receipts must also get a turn after re-pairing.
+                if window and packet.get("order"):
+                    receipt=execute_order(db,window,packet["order"],a.outpoint);window=None
+                if a.once:break
+            except (Refused,OSError,subprocess.SubprocessError) as e:
+                if a.once:raise
+                print(str(e) if isinstance(e,Refused) else "Home report unavailable. Retrying.",file=sys.stderr)
+            time.sleep(15)
+    finally:
+        if db:db.close()
+
+
+
+def main():
+    if sys.argv[1:2] == ["handset"]:
+        handset_mode(sys.argv[2:]);return
+    if sys.argv[1:2] == ["rpc"]:
+        local_rpc(sys.argv[2:])
+        return
+    p=argparse.ArgumentParser(description=__doc__)
+    sub=p.add_subparsers(dest="mode",required=True)
+    make=sub.add_parser("request",help="Create a 15-minute preview request")
+    for arg in ["public-key","destination","amount-atoms","max-fee-atoms"]:
+        make.add_argument("--"+arg,required=True)
+    quote=sub.add_parser("quote",help="Read the local node and attest the unsigned preview")
+    for arg in ["request","source","public-key","key"]:
+        quote.add_argument("--"+arg,required=True)
+    quote.add_argument("--fee-rate-atoms-per-kb",help="Explicit owner fee rate, subject to local floors and the request cap")
+    verify_cmd=sub.add_parser("verify",help="Verify against the original request and pinned connector key")
+    for arg in ["request","receipt","public-key"]:
+        verify_cmd.add_argument("--"+arg,required=True)
+    sub.add_parser("handset",help="Home wallet monitor and one-use spending window; use handset --help")
+    sub.add_parser("tor", help="Start an installed Tor client as a loopback SOCKS5 proxy for compatible apps")
+    sub.add_parser("setup", help="Find supported running wallets and choose local Tor setup directions")
+    sub.add_parser("rpc", help="Run a native MAZA RPC method on this machine; use rpc help to list methods")
+    inbox=sub.add_parser("inbox",help="Read or acknowledge your home wallet's settlement instructions")
+    which=inbox.add_mutually_exclusive_group()
+    which.add_argument("--plan", help="Show one approved plan")
+    which.add_argument("--ack", help="Acknowledge receipt of a plan on this node")
+    inbox.add_argument("--prepare",metavar="PAYMENT_ID",help="Build an unsigned payment for this plan")
+    inbox.add_argument("--max-fee-payu",help="Your maximum fee for --prepare")
+    inbox.add_argument("--public-key",default="connector.pub.pem")
+    inbox.add_argument("--key",default="connector.pem")
+    add_transport_options(inbox)
+    a=p.parse_args()
+    if a.mode=="tor":
+        run_tor()
+        return
+    if a.mode=="setup":
+        setup_mode()
+        return
+    if a.mode=="inbox":
+        need((not a.prepare and not a.max_fee_payu) or (a.prepare and a.plan and a.max_fee_payu),
+             "Use --plan, --prepare and --max-fee-payu together.")
+        action = "ack" if a.ack else "show" if a.plan else "poll"
+        packet = inbox_call(action, a.plan or a.ack, a.public_key, a.key, tor=a.tor)
+        if a.prepare:
+            packet = prepare_payment(packet, a.plan, a.prepare, a.max_fee_payu, a.public_key)
+        print(json.dumps(packet, indent=2))
+        return
+    now=int(time.time())
+    if a.mode=="request":
+        result=dict(version=VERSION,network=NETWORK,request_id=str(uuid.uuid4()),expires_at=str(now+900),connector_sha256=sha(public_der(a.public_key)).hex(),
+                    destination=a.destination,amount_atoms=a.amount_atoms,max_fee_atoms=a.max_fee_atoms)
+        request_ok(result,now)
+    else:
+        r=read_json(a.request)
+        request_ok(r,now)
+        if a.mode=="verify":
+            result=verify(r,read_json(a.receipt),a.public_key,now)
+        else:
+            need(sha(public_der(a.public_key)).hex()==r["connector_sha256"], "Request is for another connector.")
+            q,raw=build(r,a.source,a.fee_rate_atoms_per_kb)
+            sig=key_operation("sign",a.key,transcript(r,q))
+            result=dict(request=r,quote=q,unsigned_hex=raw,signature=base64.b64encode(sig).decode())
+            verify(r,result,a.public_key,int(time.time()))
+    print(json.dumps(result,indent=2))
+
+if __name__=="__main__":
+    try:
+        main()
+    except (ValueError,KeyError,TypeError,ArithmeticError,OSError,subprocess.SubprocessError) as error:
+        print("Ghost preview: "+(str(error) if isinstance(error,Refused) else "Unable to verify the local input, key or MAZA response."),file=sys.stderr)
+        sys.exit(1)
