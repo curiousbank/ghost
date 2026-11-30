@@ -1,0 +1,25 @@
+[package]
+name = "ghost-connector"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+publish = false
+description = "Tor-first Pinball home wallet connector"
+repository = "https://github.com/curiousbank/ghost"
+
+[[bin]]
+name = "ghost-rs"
+path = "src/main.rs"
+
+[dependencies]
+base64 = "0.22"
+curl = "0.4"
+libc = "0.2"
+openssl = "0.10"
+serde_json = { version = "1", features = ["arbitrary_precision"] }
+zeroize = "1"
+tempfile = "3"
+
+[profile.release]
+strip = true

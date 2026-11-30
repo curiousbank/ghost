@@ -5,3 +5,4 @@ __pycache__/
 wallet.dat
 connector-passphrase
 pinball-ghost/
+/target/
