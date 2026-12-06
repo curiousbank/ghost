@@ -114,7 +114,7 @@ fn engine(args: &[String]) -> Result<()> {
 fn exchange(opts: &Options) -> Result<Value> {
     let body = match opts.action {
         "handset" => {
-            json!({"action":"handset","reading":wallet::readings()?,"window":null,"receipt":null})
+            json!({"action":"handset","reading":wallet::readings(opts.tor)?,"window":null,"receipt":null})
         }
         _ if opts.plan.is_some() => json!({"action":opts.action,"plan":opts.plan}),
         _ => json!({"action":opts.action}),

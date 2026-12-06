@@ -4,6 +4,8 @@
 
 gHOST connects a home MAZA wallet to the Pinball handset on your phone. Your computer sends signed reports over Tor and keeps the wallet keys at home. You can also run its local Tor proxy for other wallets that support SOCKS5.
 
+The handset checks the MAZA mainnet genesis before reporting a wallet balance. ZAQ and ZAP use separate experimental networks. The public connector signs Pinball requests with Ed25519. These signatures are classical, including when the connection uses Tor.
+
 [Open the handset](https://313.cash/ghost) · [Pair a home wallet](https://313.cash/ghost?view=setup#ghost-start) · [Download Python](https://313.cash/dl/ghost) · [Download Rust for Linux x86-64](https://github.com/curiousbank/ghost/releases/tag/rust-v0.1.0)
 
 ## Rust quick start on Linux x86-64
@@ -61,6 +63,8 @@ Monitoring can be tried with an unfunded wallet. To send MAZA or publish an insc
 | Payroll connector | Separate program with its own transport. |
 
 Pinball recognizes the paired connector and receives its signed wallet readings, including the reported balance when available. Public blockchain transactions remain visible. Apps using the local proxy trust the Tor service listening on that port.
+
+The handset reading includes the connection used for that report. On Linux, the current Python download shows a Tor version when it can match the local SOCKS listener to the running Tor executable. Otherwise it reports `Tor · version unreported`. The Rust source reports that same label for Tor and `Direct HTTPS` for an explicit direct connection. The previously published Rust v0.1.0 binary omits this optional field.
 
 When Tor is down, the monitor waits and retries. The signed inbox reports an error. Neither silently falls back to direct HTTPS. If you deliberately want direct HTTPS, use `python3 ghost handset --direct` or `python3 ghost inbox --direct` for that invocation. This exposes the connector’s network IP to the Pinball endpoint. Normal subsequent starts use Tor again.
 

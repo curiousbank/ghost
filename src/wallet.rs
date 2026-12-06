@@ -91,12 +91,17 @@ fn field(v: &Value, name: &str) -> Result<u64> {
         .ok_or_else(|| format!("Missing or invalid local node field: {name}.").into())
 }
 
-pub fn readings() -> Result<Value> {
-    observe(rpc, SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
+pub fn readings(tor: bool) -> Result<Value> {
+    observe(
+        rpc,
+        SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
+        tor,
+    )
 }
 fn observe(
     mut call: impl FnMut(&str, &[&str]) -> Result<Option<String>>,
     now: u64,
+    tor: bool,
 ) -> Result<Value> {
     let chain: Value =
         serde_json::from_str(&call("getblockchaininfo", &[])?.ok_or("Missing chain status.")?)?;
@@ -122,7 +127,8 @@ fn observe(
     Ok(
         json!({"blocks":field(&chain,"blocks")?,"headers":field(&chain,"headers")?,
         "ibd":chain["initialblockdownload"].as_bool().ok_or("Missing initial download status.")?,
-        "peers":field(&network,"connections")?,"wallet":state,"balance":balance}),
+        "peers":field(&network,"connections")?,"wallet":state,"balance":balance,
+        "transport":if tor { "Tor · version unreported" } else { "Direct HTTPS" }}),
     )
 }
 
@@ -155,11 +161,12 @@ mod tests {
     }
     #[test]
     fn fixed_read_only_calls_and_absent_wallet() {
-        let mut calls = vec![];
-        let reading = observe(
-            |method, args| {
-                calls.push(method.to_string());
-                Ok(match method {
+        for (tor, transport) in [(true, "Tor · version unreported"), (false, "Direct HTTPS")] {
+            let mut calls = vec![];
+            let reading = observe(
+                |method, args| {
+                    calls.push(method.to_string());
+                    Ok(match method {
                     "getblockhash" => {
                         assert_eq!(args, ["0"]);
                         Some(GENESIS.into())
@@ -172,22 +179,24 @@ mod tests {
                     "getwalletinfo" => None,
                     _ => panic!("Unexpected RPC"),
                 })
-            },
-            1,
-        )
-        .unwrap();
-        assert_eq!(
-            reading,
-            json!({"blocks":9,"headers":10,"ibd":true,"peers":2,"wallet":"absent","balance":null})
-        );
-        assert_eq!(
-            calls,
-            [
-                "getblockchaininfo",
-                "getblockhash",
-                "getnetworkinfo",
-                "getwalletinfo"
-            ]
-        );
+                },
+                1,
+                tor,
+            )
+            .unwrap();
+            assert_eq!(
+                reading,
+                json!({"blocks":9,"headers":10,"ibd":true,"peers":2,"wallet":"absent","balance":null,"transport":transport})
+            );
+            assert_eq!(
+                calls,
+                [
+                    "getblockchaininfo",
+                    "getblockhash",
+                    "getnetworkinfo",
+                    "getwalletinfo"
+                ]
+            );
+        }
     }
 }
