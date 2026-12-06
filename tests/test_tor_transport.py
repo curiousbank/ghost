@@ -17,6 +17,24 @@ from load_connector import ghost as g
 
 
 class TorTransportTest(unittest.TestCase):
+    def test_reading_identifies_only_the_tor_process_on_our_proxy(self):
+        host = 'LISTEN 0 128 127.0.0.1:9050 0.0.0.0:* users:(("tor",pid=42,fd=3))'
+        for listener, same_binary, version, expected in (
+            (host, True, "Tor version 0.4.9.18.\n", "Tor 0.4.9.18"),
+            (host, False, "", "Tor · version unreported"),
+            (host.replace("9050", "9051"), True, "", "Tor · version unreported"),
+            (host, True, "unknown\n", "Tor · version unreported"),
+        ):
+            with self.subTest(listener=listener, version=version), \
+                 mock.patch.object(g.sys, "platform", "linux"), \
+                 mock.patch.object(g.shutil, "which", return_value="/fixture/tor"), \
+                 mock.patch.object(g.os.path, "samefile", return_value=same_binary), \
+                 mock.patch.object(g.subprocess, "check_output", side_effect=[listener, version]):
+                self.assertEqual(g.home_transport(True), expected)
+        with mock.patch.object(g.shutil, "which") as lookup:
+            self.assertEqual(g.home_transport(False), "Direct HTTPS")
+            lookup.assert_not_called()
+
     @classmethod
     def setUpClass(cls):
         cls.folder = tempfile.TemporaryDirectory()

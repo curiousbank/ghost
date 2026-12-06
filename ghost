@@ -567,6 +567,39 @@ def execute_order(db, window, order, outpoint, rpc=handset_rpc):
     return {"id":window["id"],"txid":txid}
 
 
+def home_transport(tor):
+    if not tor:
+        return "Direct HTTPS"
+    unknown = "Tor · version unreported"
+    # Only identify the Tor binary that owns the connector's exact local SOCKS listener.
+    # Platforms without that evidence still report their selected transport.
+    binary = shutil.which("tor")
+    if not binary or not sys.platform.startswith("linux"):
+        return unknown
+    host, port = TOR_PROXY
+    try:
+        rows = subprocess.check_output(
+            ["ss", "-H", "-4", "-lntp", "sport = :" + str(port)],
+            text=True, stderr=subprocess.DEVNULL, timeout=2,
+        ).splitlines()
+        listeners = [row for row in rows if len(row.split()) >= 5 and row.split()[3] == f"{host}:{port}"]
+        if len(listeners) != 1:
+            return unknown
+        pids = re.findall(r"\bpid=(\d+)\b", listeners[0])
+        if len(pids) != 1:
+            return unknown
+        active = Path("/proc") / pids[0] / "exe"
+        if not os.path.samefile(binary, active):
+            return unknown
+        result = subprocess.check_output([binary, "--version"], text=True, stderr=subprocess.DEVNULL, timeout=2)
+        match = re.match(r"^Tor version (\d{1,3}(?:\.\d{1,3}){3}(?:-(?:alpha|beta|rc))?)\.(?:\r?\n|$)", result, re.ASCII)
+        if match and os.path.samefile(binary, active):
+            return "Tor " + match[1]
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        pass
+    return unknown
+
+
 def handset_mode(args):
     import argparse
     parser=argparse.ArgumentParser(prog="ghost handset",description="Report home wallet readings. An optional window permits one send or inscription from one selected coin-only output.")
@@ -607,6 +640,8 @@ def handset_mode(args):
         print("One home window open. Exact network fee: "+a.fee+" MAZA. Ctrl-C closes this connector.",file=sys.stderr)
     elif Path("handset-receipts.sqlite3").exists():
         db=handset_journal()
+    transport_refresh = 0
+    transport = None
     try:
         while True:
             try:
@@ -617,7 +652,11 @@ def handset_mode(args):
                     for receipt_cursor,ticket,txid in rows:
                         if known_tx(txid,handset_rpc):
                             receipt={"id":ticket,"txid":txid};break
-                packet=inbox_call("handset",None,a.public_key,a.key,{"action":"handset","reading":readings(),"window":window,"receipt":receipt}, tor=a.tor)
+                if transport is None or time.monotonic() >= transport_refresh:
+                    transport = home_transport(a.tor)
+                    transport_refresh = time.monotonic() + 60
+                reading = dict(readings(), transport=transport)
+                packet=inbox_call("handset",None,a.public_key,a.key,{"action":"handset","reading":reading,"window":window,"receipt":receipt}, tor=a.tor)
                 if receipt and packet.get("received")==receipt["id"]:
                     db.execute("UPDATE handset SET reported=1 WHERE ticket=?",(receipt["id"],));db.commit();receipt=None
                 elif receipt:
